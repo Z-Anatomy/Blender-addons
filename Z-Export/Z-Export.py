@@ -3,7 +3,7 @@ bl_info = {
     "author": "Marcin Zielinski, Morgan Le Chénéchal, Gauthier Kervyn",
     "description": "Preparatory operations for FBX export",
     "blender": (5, 0, 0),
-    "version": (1, 20, 0),
+    "version": (1, 21, 0),
     "location": "View3D > Sidebar > Z-Anatomy",
     "category": "Interface"
 }
@@ -1354,6 +1354,143 @@ def set_parent_keep_world(ob, parent):
     ob.matrix_world = world
 
 
+# ----------------------------------------------------------------------------
+# Clean group transforms: groups at rotation 0 and scale 1, nothing moves
+# ----------------------------------------------------------------------------
+
+def is_group_object(ob):
+    """An object that only holds others: an empty, or a mesh without vertices."""
+    return ob.type == 'EMPTY' or (ob.type == 'MESH' and len(ob.data.vertices) == 0)
+
+
+def referenced_objects():
+    """Objects used by a modifier or a constraint (mirror object...): their transform matters."""
+    refs = set()
+    for ob in bpy.data.objects:
+        for m in ob.modifiers:
+            for attr in ("mirror_object", "offset_object", "object", "start_cap", "end_cap", "curve", "target"):
+                v = getattr(m, attr, None)
+                if isinstance(v, bpy.types.Object):
+                    refs.add(v)
+        for c in ob.constraints:
+            v = getattr(c, "target", None)
+            if isinstance(v, bpy.types.Object):
+                refs.add(v)
+    return refs
+
+
+def has_local_mess(ob):
+    """Delta transforms, quaternion rotation or parent inverse matrix: leftovers of old FBX imports."""
+    return (any(abs(v) > 1e-6 for v in ob.delta_location) or any(abs(v) > 1e-6 for v in ob.delta_rotation_euler)
+            or any(abs(a - b) > 1e-6 for a, b in zip(ob.delta_rotation_quaternion, (1, 0, 0, 0)))
+            or any(abs(v - 1) > 1e-6 for v in ob.delta_scale) or ob.rotation_mode in ('QUATERNION', 'AXIS_ANGLE')
+            or ob.matrix_parent_inverse != Matrix.Identity(4))
+
+
+def reset_deltas(ob):
+    """Delta transforms back to neutral and rotation in XYZ degrees (the matrix is set again just after)."""
+    ob.delta_location = (0, 0, 0)
+    ob.delta_rotation_euler = (0, 0, 0)
+    ob.delta_rotation_quaternion = (1, 0, 0, 0)
+    ob.delta_scale = (1, 1, 1)
+    if ob.rotation_mode in ('QUATERNION', 'AXIS_ANGLE'):
+        ob.rotation_mode = 'XYZ'
+
+
+def world_matrices(objects):
+    """World matrix of each object computed from its parents (independent of what is visible or evaluated)."""
+    world = {}
+
+    def w(ob):
+        m = world.get(ob)
+        if m is None:
+            m = ob.matrix_basis.copy()
+            if ob.parent:
+                m = w(ob.parent) @ ob.matrix_parent_inverse @ m
+            world[ob] = m
+        return m
+    for ob in objects:
+        w(ob)
+    return world
+
+
+def clean_group_transforms(scene):
+    """Groups get rotation 0 and scale 1 (only their position is kept); their children are recomputed so that
+    their place in the scene does not change. Returns (cleaned groups, skipped groups with reason, max shift)."""
+    objs = list(scene.objects)
+    world = world_matrices(objs)
+    refs = referenced_objects()
+    skipped = {}
+    cleaned = []
+    for ob in objs:
+        if not is_group_object(ob):
+            continue
+        loc, rot, sca = world[ob].decompose()
+        if ob in refs:
+            skipped[ob.name] = "used by a modifier or constraint"
+        elif ob.constraints:
+            skipped[ob.name] = "has constraints"
+        elif ob.parent and ob.parent_type != 'OBJECT':
+            skipped[ob.name] = "parent type " + ob.parent_type
+        elif any(c.parent_type != 'OBJECT' or c.constraints for c in ob.children):
+            skipped[ob.name] = "a child has constraints or a vertex/bone parent"
+        elif (abs(rot.angle) > 1e-6 or any(abs(s - 1) > 1e-6 for s in sca)      # not aligned with the world
+              or has_local_mess(ob)):                                         # or deltas, quaternion...
+            cleaned.append(ob)
+    cleaned_set = set(cleaned)
+    target = {ob: (Matrix.Translation(world[ob].translation) if ob in cleaned_set else world[ob]) for ob in objs}
+    to_set = set(cleaned)
+    for g in cleaned:
+        to_set.update(g.children)
+    # parents first, so that each basis is computed from final values
+    depth = lambda ob: 0 if ob.parent is None else 1 + depth(ob.parent)
+    for ob in sorted(to_set, key=depth):
+        reset_deltas(ob)
+        ob.matrix_parent_inverse = Matrix.Identity(4)
+        ob.matrix_basis = (target[ob.parent].inverted() @ target[ob]) if ob.parent else target[ob].copy()
+    after = world_matrices(objs)
+    shift = 0.0
+    for ob in objs:
+        if ob in cleaned_set:
+            continue
+        d = after[ob] - world[ob]
+        shift = max(shift, max(abs(d[i][j]) for i in range(4) for j in range(4)))
+    return cleaned, skipped, shift
+
+
+class ZEXPORT_OT_clean_group_transforms(bpy.types.Operator):
+    """Groups (objects without geometry) at rotation 0 and scale 1, without moving anything"""
+    bl_idname = "zexport.clean_group_transforms"
+    bl_label = "Clean group transforms"
+    bl_description = ("Groups (empties and meshes without vertices) get rotation 0 and scale 1; their children are "
+                      "recomputed so that nothing moves in the scene. Removes the 90° rotations and odd scales left by "
+                      "old imports. Report in the text '0.Rapport groupes'")
+    bl_options = {'REGISTER', 'UNDO'}
+
+    def execute(self, context):
+        if context.scene.get(PREPARED_FLAG):
+            self.report({'ERROR'}, "Use it in the original .blend, not in the _Export copy")
+            return {'CANCELLED'}
+        if context.mode != 'OBJECT' and context.view_layer.objects.active is not None:
+            bpy.ops.object.mode_set(mode='OBJECT')
+        cleaned, skipped, shift = clean_group_transforms(context.scene)
+        lines = [f"NETTOYAGE DES GROUPES - {Path(bpy.data.filepath).name} - {datetime.now():%d/%m/%Y %H:%M}",
+                 f"{len(cleaned)} groupes remis à rotation 0 et échelle 1 (enfants recalculés).",
+                 f"Plus grand déplacement d'un objet non-groupe : {shift:.2e} (0 = rien n'a bougé).", ""]
+        if skipped:
+            lines.append(f"{len(skipped)} groupes laissés tels quels :")
+            lines += [f"  {n} : {why}" for n, why in sorted(skipped.items())]
+            lines.append("")
+        lines.append("Groupes nettoyés :")
+        lines += ["  " + g.name for g in sorted(cleaned, key=lambda o: o.name)]
+        txt = bpy.data.texts.get("0.Rapport groupes") or bpy.data.texts.new("0.Rapport groupes")
+        txt.clear()
+        txt.write("\n".join(lines))
+        level = 'INFO' if shift < 1e-4 else 'WARNING'
+        self.report({level}, f"{len(cleaned)} groups cleaned, max shift {shift:.1e} - see '0.Rapport groupes'")
+        return {'FINISHED'}
+
+
 class ZEXPORT_OT_fix_small_errors(bpy.types.Operator):
     """Fix automatically the errors of the report that have only one possible fix"""
     bl_idname = "zexport.fix_small_errors"
@@ -1846,6 +1983,9 @@ class VIEW3D_PT_ZExport(bpy.types.Panel):
         row = box.row()
         row.enabled = not context.scene.get(PREPARED_FLAG)
         row.operator("zexport.fix_small_errors", text="1b. Fix small errors", icon='TOOL_SETTINGS')
+        row = box.row()
+        row.enabled = not context.scene.get(PREPARED_FLAG)
+        row.operator("zexport.clean_group_transforms", text="1c. Clean group transforms", icon='ORIENTATION_GLOBAL')
         prepared = bool(context.scene.get(PREPARED_FLAG))
         row = box.row()
         row.enabled = not prepared
@@ -1898,6 +2038,7 @@ class VIEW3D_PT_ZExport(bpy.types.Panel):
 
 classes = [
     ZEXPORT_Preferences,
+    ZEXPORT_OT_clean_group_transforms,
     ZEXPORT_ExportGroup,
     ZEXPORT_OT_export_all,
     OBJECT_OT_translate_atlas,
