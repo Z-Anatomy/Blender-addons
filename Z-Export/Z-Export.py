@@ -3,7 +3,7 @@ bl_info = {
     "author": "Marcin Zielinski, Morgan Le Chénéchal, Gauthier Kervyn",
     "description": "Preparatory operations for FBX export",
     "blender": (5, 0, 0),
-    "version": (1, 21, 0),
+    "version": (1, 22, 0),
     "location": "View3D > Sidebar > Z-Anatomy",
     "category": "Interface"
 }
@@ -1050,6 +1050,26 @@ def line_label_suffixes(objs, final):
     return ("i", "s") if counts["i"] > counts["j"] else ("j", "t")
 
 
+def self_named_labels(objs, final):
+    """[(label, line or None, structure, named object)]: labels that name the structure they point to, or one of
+    its parents ('Sacrum.t' on the line of the sacrum). They make no sense in the hierarchy and are removed."""
+    in_scope = set(objs)
+    code = lambda ob: split_suffix(final.get(ob) or final_name(ob))[0]
+    found = []
+    for label in objs:
+        if name_kind(final[label]) != "label":
+            continue
+        line = label.parent if label.parent in in_scope and name_kind(final[label.parent]) == "line" else None
+        structure = line.parent if line else label.parent
+        p = structure
+        while p:
+            if code(p) == code(label):
+                found.append((label, line, structure, p))
+                break
+            p = p.parent
+    return found
+
+
 def classify_same_names(objs, final):
     """Groups of objects that would get the same name, sorted into:
     old_labels: (label, line) - label (text) parent of its line, both without suffix: old hierarchy
@@ -1144,6 +1164,13 @@ def build_report(context):
             f"renomme la ligne .{line_suf} et le label .{label_suf}, met la ligne sous la structure et le label sous la ligne.",
             [f"{final[label]} : {label.name} (label) > {line.name} (ligne)  [{top_collection(label, tops)}]"
              for label, line in old_labels])
+    section("Label qui porte le nom de sa propre structure [supprimé par « Fix small errors »]",
+            "Un label nomme une partie de la structure : celui qui répète le nom de la structure (ou d'un de ses "
+            "parents) n'a pas de sens dans la hiérarchie. « Fix small errors » le supprime, avec sa ligne si elle ne "
+            "porte rien d'autre.",
+            [f"{final[label]} : {label.name}" + (f" (ligne {line.name})" if line else " (sans ligne)") +
+             f" sous {structure.name if structure else 'rien'}" + (f", nom de {named.name}" if named is not structure else "") +
+             f"  [{top_collection(label, tops)}]" for label, line, structure, named in self_named_labels(objs, final)])
     sign = right_sign(objs, final)
     section("Paire gauche/droite sans suffixe [corrigé par « Fix small errors »]",
             "Deux objets du même code, un de chaque côté : « Fix small errors » leur ajoute .r / .l selon leur position.",
@@ -1495,7 +1522,8 @@ class ZEXPORT_OT_fix_small_errors(bpy.types.Operator):
     """Fix automatically the errors of the report that have only one possible fix"""
     bl_idname = "zexport.fix_small_errors"
     bl_label = "Fix small errors"
-    bl_description = ("Fix what the check can fix with certainty: old label/line pairs, left/right pairs without "
+    bl_description = ("Fix what the check can fix with certainty: old label/line pairs, labels named like their "
+                      "own structure (removed), left/right pairs without "
                       "suffix, missing sides added to MirrorIt, double suffixes, mesh names found in 0.Translations, "
                       "mirror object of mirror modifiers. Every change is listed in '0.Rapport corrections'. Ctrl+Z undoes")
     bl_options = {'REGISTER', 'UNDO'}
@@ -1569,6 +1597,21 @@ class ZEXPORT_OT_fix_small_errors(bpy.types.Operator):
                 f"{line_old} -> {line.name} (sous {structure.name if structure else 'rien'}), "
                 f"{label_old} -> {label.name} (sous la ligne)")
 
+        # 3b. labels named like their own structure: removed, with their line when it holds nothing else
+        final = {ob: final_name(ob) for ob in objs}
+        doomed = []
+        for label, line, structure, named in self_named_labels(objs, final):
+            with_line = line is not None and len(line.children) == 1
+            log["Label au nom de sa propre structure supprimé"].append(
+                label.name + (f" et sa ligne {line.name}" if with_line else "") +
+                f" (sous {structure.name if structure else 'rien'}" + (f", nom de {named.name})" if named is not structure else ")"))
+            doomed += [label] + ([line] if with_line else [])
+        if doomed:
+            gone = set(doomed)
+            objs = [ob for ob in objs if ob not in gone]
+            for ob in doomed:
+                bpy.data.objects.remove(ob, do_unlink=True)
+            final = {ob: final_name(ob) for ob in objs}
         # 4. left/right pairs without suffix: .r / .l from the position
         sign = right_sign(objs, final)
         for a, b in pairs:
