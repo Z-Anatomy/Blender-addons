@@ -3,7 +3,7 @@ bl_info = {
     "author": "Marcin Zielinski, Morgan Le Chénéchal, Gauthier Kervyn",
     "description": "Preparatory operations for FBX export",
     "blender": (5, 0, 0),
-    "version": (1, 19, 0),
+    "version": (1, 20, 0),
     "location": "View3D > Sidebar > Z-Anatomy",
     "category": "Interface"
 }
@@ -1255,8 +1255,8 @@ def build_report(context):
     return count, "\n".join(head + body)
 
 
-def write_report_text(text):
-    txt = bpy.data.texts.get(REPORT_TEXT_NAME) or bpy.data.texts.new(REPORT_TEXT_NAME)
+def write_report_text(text, name=REPORT_TEXT_NAME):
+    txt = bpy.data.texts.get(name) or bpy.data.texts.new(name)
     txt.clear()
     txt.write(text)
     return txt
@@ -1653,53 +1653,171 @@ class ZEXPORT_OT_export_fbx(bpy.types.Operator):
             self.report({'ERROR'}, "Select one or more collections in the Outliner")
             return {'CANCELLED'}
 
-        objs = []
-        for col in cols:
-            for ob in col.all_objects:
-                if ob not in objs:
-                    objs.append(ob)
-        if context.mode != 'OBJECT' and context.view_layer.objects.active is not None:
-            bpy.ops.object.mode_set(mode='OBJECT')
-        for ob in context.view_layer.objects:
-            ob.select_set(False)
-        missing = 0
-        for ob in objs:
-            try:
-                ob.hide_set(False)
-                ob.select_set(True)
-            except RuntimeError:            # object not in the view layer (excluded collection)
-                missing += 1
+        level, msg = export_collections(context, cols, self.folder, self.file_name)
+        self.report({level}, msg)
+        return {'FINISHED'} if level != 'ERROR' else {'CANCELLED'}
 
-        name = safe_filename(self.file_name.strip() or fbx_default_name(cols[0].name))
-        folder = fbx_folder(self.folder)
+
+def export_collections(context, cols, folder_text, file_name=""):
+    """Export the objects of the collections into one FBX. Returns (report level, message)."""
+    objs = []
+    for col in cols:
+        for ob in col.all_objects:
+            if ob not in objs:
+                objs.append(ob)
+    if context.mode != 'OBJECT' and context.view_layer.objects.active is not None:
+        bpy.ops.object.mode_set(mode='OBJECT')
+    for ob in context.view_layer.objects:
+        ob.select_set(False)
+    missing = 0
+    for ob in objs:
         try:
-            folder.mkdir(parents=True, exist_ok=True)
-        except OSError as e:
-            self.report({'ERROR'}, f"Folder not usable: {folder} ({e})")
-            return {'CANCELLED'}
-        remember_fbx_folder(context, self.folder.strip())
-        path = folder / f"{name}.fbx"
-        archived = None
-        if path.exists():
-            # Unity ignores folders ending with "~": old FBX kept in a Unity project are not imported
-            archive_dir = folder / ("Archives~" if "Assets" in folder.parts else "Archives")
-            archive_dir.mkdir(exist_ok=True)
-            stamp = datetime.now().strftime("%d%m%y")
-            archived = archive_dir / f"{name}{stamp}.fbx"
-            n = 2
-            while archived.exists():
-                archived = archive_dir / f"{name}{stamp}_{n}.fbx"
-                n += 1
-            path.rename(archived)
+            ob.hide_set(False)
+            ob.select_set(True)
+        except RuntimeError:            # object not in the view layer (excluded collection)
+            missing += 1
 
-        bpy.ops.export_scene.fbx(filepath=str(path), **FBX_SETTINGS)
-        msg = f"{path}: {len(objs) - missing} objects from {len(cols)} collection(s)"
-        if archived:
-            msg += f" | previous file archived as {archived.name}"
-        if missing:
-            msg += f" | {missing} objects not exported (collection excluded from the view layer)"
-        self.report({'WARNING'} if missing else {'INFO'}, msg)
+    name = safe_filename(file_name.strip() or fbx_default_name(cols[0].name))
+    folder = fbx_folder(folder_text)
+    try:
+        folder.mkdir(parents=True, exist_ok=True)
+    except OSError as e:
+        return 'ERROR', f"Folder not usable: {folder} ({e})"
+    remember_fbx_folder(context, folder_text.strip())
+    path = folder / f"{name}.fbx"
+    archived = None
+    if path.exists():
+        # Unity ignores folders ending with "~": old FBX kept in a Unity project are not imported
+        archive_dir = folder / ("Archives~" if "Assets" in folder.parts else "Archives")
+        archive_dir.mkdir(exist_ok=True)
+        stamp = datetime.now().strftime("%d%m%y")
+        archived = archive_dir / f"{name}{stamp}.fbx"
+        n = 2
+        while archived.exists():
+            archived = archive_dir / f"{name}{stamp}_{n}.fbx"
+            n += 1
+        path.rename(archived)
+
+    bpy.ops.export_scene.fbx(filepath=str(path), **FBX_SETTINGS)
+    msg = f"{path}: {len(objs) - missing} objects from {len(cols)} collection(s)"
+    if archived:
+        msg += f" | previous file archived as {archived.name}"
+    if missing:
+        msg += f" | {missing} objects not exported (collection excluded from the view layer)"
+    return ('WARNING' if missing else 'INFO'), msg
+
+
+# ----------------------------------------------------------------------------
+# Export all: one FBX per top collection of the scene
+# ----------------------------------------------------------------------------
+
+NOT_EXPORTED_TOP = {PRODUCTION_COLLECTION, BONUS_COLLECTION, "Lowpoly version"}
+# collections exported in the FBX of another one: (words of the collection, words of its host)
+EXPORTED_WITH = [(("insertion",), ("skelet", "ostéo", "osteo"))]
+# proposed unchecked (helpers of the .blend, not part of the model)
+UNCHECKED_BY_DEFAULT = ("plans de coupe", "cross section")
+EXPORT_ALL_OFF = "zexport_export_all_off"      # groups unchecked by the user, remembered in the .blend
+
+
+def export_groups(context):
+    """[(file name, [collections])]: one per top collection holding exported objects, the muscular insertions
+    joined to the skeleton, in Outliner order."""
+    skip = excluded_collections(context)
+    tops = [c for c in context.scene.collection.children
+            if c.name not in NOT_EXPORTED_TOP and c not in skip
+            and any(ob.type in EXPORTED_TYPES for ob in c.all_objects)]
+    groups = [[c] for c in tops]
+    for words, host_words in EXPORTED_WITH:
+        for group in list(groups):
+            col = group[0]
+            if len(group) == 1 and any(w in col.name.lower() for w in words):
+                host = next((g for g in groups if g is not group
+                             and any(w in g[0].name.lower() for w in host_words)), None)
+                if host:
+                    host.append(col)
+                    groups.remove(group)
+    return [(fbx_default_name(g[0].name), g) for g in groups]
+
+
+class ZEXPORT_ExportGroup(bpy.types.PropertyGroup):
+    file_name: bpy.props.StringProperty(name="File name")
+    collections: bpy.props.StringProperty()
+    use: bpy.props.BoolProperty(name="Export", default=True)
+
+
+class ZEXPORT_OT_export_all(bpy.types.Operator):
+    """Export every system in its own FBX"""
+    bl_idname = "zexport.export_all"
+    bl_label = "Export all"
+    bl_description = ("One FBX per top collection of the scene (muscular insertions with the skeleton), "
+                      "in the chosen folder. Not exported: Production collections, Collections bonus, "
+                      "Lowpoly version and collections excluded from the view layer")
+    bl_options = {'REGISTER'}
+
+    folder: bpy.props.StringProperty(
+        name="Folder", subtype='DIR_PATH',
+        description="Destination folder (empty: 'Exported fbx' next to the .blend)")
+    groups: bpy.props.CollectionProperty(type=ZEXPORT_ExportGroup)
+
+    def invoke(self, context, event):
+        if not context.scene.get(PREPARED_FLAG):
+            self.report({'ERROR'}, "Run 'Prepare export' first")
+            return {'CANCELLED'}
+        self.folder = remembered_fbx_folder(context)
+        off = set(context.scene.get(EXPORT_ALL_OFF, []))
+        self.groups.clear()
+        for name, cols in export_groups(context):
+            item = self.groups.add()
+            item.file_name = name
+            item.collections = SEP.join(c.name for c in cols)
+            item.use = (name not in off if off or EXPORT_ALL_OFF in context.scene
+                        else not any(w in name.lower() for w in UNCHECKED_BY_DEFAULT))
+        if not self.groups:
+            self.report({'ERROR'}, "No collection to export")
+            return {'CANCELLED'}
+        return context.window_manager.invoke_props_dialog(self, width=560)
+
+    def draw(self, context):
+        layout = self.layout
+        layout.prop(self, "folder")
+        layout.label(text="Files (collections):")
+        for item in self.groups:
+            row = layout.row()
+            row.prop(item, "use", text=f"{item.file_name}.fbx")
+            row.label(text=item.collections.replace(SEP, " + "))
+        layout.label(text="Blender is blocked during the export (several minutes per system).", icon='INFO')
+
+    def execute(self, context):
+        if not context.scene.get(PREPARED_FLAG):
+            self.report({'ERROR'}, "Run 'Prepare export' first")
+            return {'CANCELLED'}
+        context.scene[EXPORT_ALL_OFF] = [i.file_name for i in self.groups if not i.use]
+        chosen = [i for i in self.groups if i.use]
+        lines, worst = [], 'INFO'
+        wm = context.window_manager
+        wm.progress_begin(0, len(chosen))
+        for n, item in enumerate(chosen):
+            cols = [bpy.data.collections.get(c) for c in item.collections.split(SEP)]
+            cols = [c for c in cols if c]
+            print(f"Z-Export: export {n + 1}/{len(chosen)} {item.file_name}.fbx ...")
+            start = datetime.now()
+            try:
+                level, msg = export_collections(context, cols, self.folder, item.file_name)
+            except Exception as e:      # one failed file must not stop the others
+                level, msg = 'ERROR', f"{item.file_name}: FAILED ({e})"
+            lines.append(f"{msg} ({(datetime.now() - start).seconds} s)")
+            print("   " + lines[-1])
+            if level == 'ERROR' or (level == 'WARNING' and worst == 'INFO'):
+                worst = level
+            wm.progress_update(n + 1)
+        wm.progress_end()
+        write_report_text(f"EXPORT FBX - {datetime.now():%d/%m/%Y %H:%M}\n" + "\n".join("- " + l for l in lines),
+                          name="0.Rapport export FBX")
+        self.report({worst}, f"{len(chosen)} FBX exported - see the text '0.Rapport export FBX'")
         return {'FINISHED'}
+
+
+SEP = "\x1f"     # separator of collection names (cannot appear in a name typed in Blender)
 
 
 def outliner_export_menu(self, context):
@@ -1735,6 +1853,9 @@ class VIEW3D_PT_ZExport(bpy.types.Panel):
         row = box.row()
         row.enabled = prepared
         row.operator("zexport.export_fbx", text="3. Export active collection", icon='EXPORT')
+        row = box.row()
+        row.enabled = prepared
+        row.operator("zexport.export_all", text="4. Export all", icon='EXPORT')
         box.label(text="Several collections: Outliner > right click")
         box.label(text="FBX -> " + str(fbx_folder(remembered_fbx_folder(context))), icon='FILE_FOLDER')
 
@@ -1777,6 +1898,8 @@ class VIEW3D_PT_ZExport(bpy.types.Panel):
 
 classes = [
     ZEXPORT_Preferences,
+    ZEXPORT_ExportGroup,
+    ZEXPORT_OT_export_all,
     OBJECT_OT_translate_atlas,
     ZEXPORT_OT_mirror_it,
     ZEXPORT_OT_thicken_lines,
