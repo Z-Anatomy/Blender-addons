@@ -3,7 +3,7 @@ bl_info = {
     "author": "Marcin Zielinski, Morgan Le Chénéchal, Gauthier Kervyn",
     "description": "Preparatory operations for FBX export",
     "blender": (5, 0, 0),
-    "version": (1, 18, 1),
+    "version": (1, 19, 0),
     "location": "View3D > Sidebar > Z-Anatomy",
     "category": "Interface"
 }
@@ -33,6 +33,11 @@ def clean_name(name):
         parts = name.split(suffix, 1)
         return parts[0], suffix + parts[1]
     return name, ''
+
+def fbx_default_name(collection_name):
+    """'Skeletal system' for '1: Skeletal system': the number only serves the Blender shortcuts."""
+    return safe_filename(re.sub(r"^\s*\d+\s*[:.\-_)]\s*", "", collection_name) or collection_name)
+
 
 def safe_filename(name):
     """Name usable as a Windows file name (characters : ? * < > | " / and backslash replaced by _)."""
@@ -874,6 +879,7 @@ class ZEXPORT_OT_list_objects_and_defs(bpy.types.Operator):
 
 REPORT_TEXT_NAME = "0.Rapport export"
 EXPORT_DIR_NAME = "Exported fbx"
+EXPORT_DIR_PROP = "zexport_fbx_folder"     # destination folder remembered in the .blend (scene property)
 PREPARED_FLAG = "zexport_prepared"
 PRODUCTION_COLLECTION = "Production collections"
 TENDONS_COLLECTION = "Tendons"
@@ -1571,6 +1577,43 @@ def selected_collections(context):
     return sorted(chosen, key=lambda c: order.index(c) if c in order else len(order))
 
 
+class ZEXPORT_Preferences(bpy.types.AddonPreferences):
+    bl_idname = __name__
+
+    fbx_folder: bpy.props.StringProperty(
+        name="Last FBX folder", subtype='DIR_PATH',
+        description="Folder of the last FBX export, proposed for .blend files that have none")
+
+    def draw(self, context):
+        self.layout.prop(self, "fbx_folder")
+
+
+def addon_prefs(context):
+    addon = context.preferences.addons.get(__name__)
+    return addon.preferences if addon else None
+
+
+def remembered_fbx_folder(context):
+    """Folder of this .blend, else the last one used, else '' ('Exported fbx' next to the .blend)."""
+    folder = context.scene.get(EXPORT_DIR_PROP, "")
+    if not folder:
+        prefs = addon_prefs(context)
+        folder = prefs.fbx_folder if prefs else ""
+    return folder
+
+
+def remember_fbx_folder(context, folder):
+    context.scene[EXPORT_DIR_PROP] = folder
+    prefs = addon_prefs(context)
+    if prefs and folder:
+        prefs.fbx_folder = folder
+
+
+def fbx_folder(folder):
+    folder = folder.strip()
+    return Path(bpy.path.abspath(folder)) if folder else Path(bpy.path.abspath("//")) / EXPORT_DIR_NAME
+
+
 class ZEXPORT_OT_export_fbx(bpy.types.Operator):
     """Export the selected collections into one FBX"""
     bl_idname = "zexport.export_fbx"
@@ -1580,6 +1623,10 @@ class ZEXPORT_OT_export_fbx(bpy.types.Operator):
     bl_options = {'REGISTER'}
 
     file_name: bpy.props.StringProperty(name="File name", description="Name of the FBX file (without .fbx)")
+    folder: bpy.props.StringProperty(
+        name="Folder", subtype='DIR_PATH',
+        description="Destination folder, remembered in the .blend and by the add-on (for example the Models folder "
+                    "of the Unity project). Empty: 'Exported fbx' next to the .blend")
     collection_names: bpy.props.StringProperty(options={'HIDDEN', 'SKIP_SAVE'})
 
     def invoke(self, context, event):
@@ -1587,12 +1634,14 @@ class ZEXPORT_OT_export_fbx(bpy.types.Operator):
         if not cols:
             self.report({'ERROR'}, "Select one or more collections in the Outliner")
             return {'CANCELLED'}
-        self.file_name = safe_filename(cols[0].name)
+        self.file_name = fbx_default_name(cols[0].name)
+        self.folder = remembered_fbx_folder(context)
         self.collection_names = ", ".join(c.name for c in cols)
         return context.window_manager.invoke_props_dialog(self, width=420)
 
     def draw(self, context):
         self.layout.label(text="Collections: " + self.collection_names)
+        self.layout.prop(self, "folder")
         self.layout.prop(self, "file_name")
 
     def execute(self, context):
@@ -1621,13 +1670,19 @@ class ZEXPORT_OT_export_fbx(bpy.types.Operator):
             except RuntimeError:            # object not in the view layer (excluded collection)
                 missing += 1
 
-        name = safe_filename(self.file_name.strip() or cols[0].name)
-        folder = Path(bpy.path.abspath("//")) / EXPORT_DIR_NAME
-        folder.mkdir(exist_ok=True)
+        name = safe_filename(self.file_name.strip() or fbx_default_name(cols[0].name))
+        folder = fbx_folder(self.folder)
+        try:
+            folder.mkdir(parents=True, exist_ok=True)
+        except OSError as e:
+            self.report({'ERROR'}, f"Folder not usable: {folder} ({e})")
+            return {'CANCELLED'}
+        remember_fbx_folder(context, self.folder.strip())
         path = folder / f"{name}.fbx"
         archived = None
         if path.exists():
-            archive_dir = folder / "Archives"
+            # Unity ignores folders ending with "~": old FBX kept in a Unity project are not imported
+            archive_dir = folder / ("Archives~" if "Assets" in folder.parts else "Archives")
             archive_dir.mkdir(exist_ok=True)
             stamp = datetime.now().strftime("%d%m%y")
             archived = archive_dir / f"{name}{stamp}.fbx"
@@ -1638,7 +1693,7 @@ class ZEXPORT_OT_export_fbx(bpy.types.Operator):
             path.rename(archived)
 
         bpy.ops.export_scene.fbx(filepath=str(path), **FBX_SETTINGS)
-        msg = f"{path.name}: {len(objs) - missing} objects from {len(cols)} collection(s)"
+        msg = f"{path}: {len(objs) - missing} objects from {len(cols)} collection(s)"
         if archived:
             msg += f" | previous file archived as {archived.name}"
         if missing:
@@ -1681,6 +1736,7 @@ class VIEW3D_PT_ZExport(bpy.types.Panel):
         row.enabled = prepared
         row.operator("zexport.export_fbx", text="3. Export active collection", icon='EXPORT')
         box.label(text="Several collections: Outliner > right click")
+        box.label(text="FBX -> " + str(fbx_folder(remembered_fbx_folder(context))), icon='FILE_FOLDER')
 
         box = layout.box()
         box.label(text="Actions", icon='FILE_SCRIPT')
@@ -1720,6 +1776,7 @@ class VIEW3D_PT_ZExport(bpy.types.Panel):
 # ============================================================================
 
 classes = [
+    ZEXPORT_Preferences,
     OBJECT_OT_translate_atlas,
     ZEXPORT_OT_mirror_it,
     ZEXPORT_OT_thicken_lines,
