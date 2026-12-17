@@ -16,3 +16,9 @@
 
 **Licence** : [CC-BY-SA 4.0](LICENSE)
 **Auteurs** : Marcin Zieliński, Gauthier Kervyn
+
+## Organisation du dépôt
+
+- Chaque add-on a son dossier de sources : `Z-Export/` contient `Z-Export.py`, son `.blend` d'exemple éventuel et son `_Readme.md`.
+- Les `.zip` à la racine sont les fichiers à installer dans Blender (Edit > Preferences > Add-ons > Install from Disk). Ils sont fabriqués à partir des dossiers par `python make_zips.py` : modifier le dossier, puis relancer le script (un zip n'est réécrit que si un de ses fichiers a changé).
+- L'historique de chaque fichier est gardé par git : inutile de garder des copies de sauvegarde (`v1.18.0/`, `.blend1`...).
